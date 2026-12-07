@@ -1,18 +1,20 @@
 # Unpacked
 
-**Ask anything. Get the best answer on the internet.**
+**[unpacked.fyi](https://unpacked.fyi)** — ask a question, get a finished article in two to three minutes.
 
-Unpacked ([unpacked.fyi](https://unpacked.fyi)) turns a plain question into a complete, visual, opinionated article in two to three minutes. Not a chatbot reply — a finished editorial piece with a clear verdict, real quotes from Reddit and X, live market data, and charts.
+Unpacked turns a plain question into a complete, visual, opinionated article. Not a chatbot reply — a finished editorial piece with a clear verdict, quotes from Reddit and X, live market data, and charts.
 
-Every article picks a winner. After it's delivered, three independent AI models fact-check every claim.
+Every article picks a winner. After it's delivered, three independent models fact-check every claim: Gemini, Claude Haiku, and GPT-4o-mini.
 
-## What It Produces
+Built by [Colin Fitzpatrick](https://colinfitzpatrick.io).
+
+## What it produces
 
 Fourteen article types, chosen automatically by the planner — buyer guides, head-to-head comparisons, explainers, decision guides, how-tos, roundups, ranked lists, myth busters, timelines, visual lists, news analysis, trend analysis, breaking news and deep dives.
 
 Structure follows the question. Product queries get image-heavy layouts with product cards and galleries; explainers get charts, timelines and worked examples. Each type declares which components are required, allowed and forbidden, and those constraints are enforced at writing time.
 
-## How It Works — 8 Stages
+## How it works — 8 stages
 
 | # | Stage | Model | Entry point |
 |---|-------|-------|-------------|
@@ -27,25 +29,25 @@ Structure follows the question. Product queries get image-heavy layouts with pro
 
 Orchestrated by `lib/write-pipeline.ts`, which runs the phases in parallel where it can and records timings. Active model IDs live in one place: `lib/models.ts`.
 
-## Live Data
+## Live data
 
 Polymarket prediction odds, Yahoo Finance quotes with sparklines, and Google Trends interest curves — fetched during research, not recalled from training data. See `lib/data-sources/`.
 
-## Tech Stack
+## Tech stack
 
 | Layer | Technology |
 |-------|------------|
 | Framework | Next.js 16 (App Router, Turbopack), React 19, TypeScript 5.9 |
-| AI | Anthropic (Haiku 4.5, Sonnet 5), Google Gemini 2.5 Flash, OpenAI (fact-check arbitration only) |
+| AI | Anthropic (Haiku 4.5, Sonnet 5), Google Gemini 2.5 Flash, OpenAI GPT-4o-mini (fact-check only) |
 | Research | Brave Search API, Reddit public JSON, SerpAPI |
 | Database | Supabase (PostgreSQL) + Supabase Auth (Google OAuth) |
 | Storage | Supabase Storage (`article-images`) |
 | Payments | Stripe |
 | Charts | Recharts |
 | Styling | Tailwind CSS 4 |
-| Hosting | Vercel Pro (auto-deploy from `main`, cron for the daily article) |
+| Hosting | Vercel (auto-deploy from `main`, cron for the daily article) |
 
-## Getting Started
+## Getting started
 
 ```bash
 npm install
@@ -63,7 +65,7 @@ Verify a change builds before committing:
 npm run build
 ```
 
-## Environment Variables
+## Environment variables
 
 Required for the full pipeline:
 
@@ -71,7 +73,7 @@ Required for the full pipeline:
 ANTHROPIC_API_KEY              # Planning, editorial, premium writing
 GOOGLE_GEMINI_API_KEY          # Blueprint, writing, fact-check, social
 BRAVE_SEARCH_API_KEY           # Web + image research
-OPENAI_API_KEY                 # Fact-check arbitration
+OPENAI_API_KEY                 # Fact-check arbitration (GPT-4o-mini)
 NEXT_PUBLIC_SUPABASE_URL
 NEXT_PUBLIC_SUPABASE_ANON_KEY
 SUPABASE_SERVICE_ROLE_KEY      # Server-side only
@@ -91,8 +93,6 @@ The full list, including admin and tuning variables, is in [CLAUDE.md](CLAUDE.md
 
 ## Documentation
 
-Seven canonical files live in the repo root. Anything else is a working draft.
-
 | File | What it holds |
 |------|---------------|
 | [CLAUDE.md](CLAUDE.md) | Technical reference — stack, pipeline, schema, workflow rules |
@@ -106,4 +106,4 @@ Seven canonical files live in the repo root. Anything else is a working draft.
 
 ## License
 
-Private project. All rights reserved.
+All rights reserved.
