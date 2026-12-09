@@ -175,8 +175,9 @@ Every article flows through these stages in order. File paths and models verifie
   - Product images: `google → brave`
   - Editorial sections: `google → brave` for news/breaking, else `google → pexels → unsplash → brave`
 - `generateHeroQuery()` — Haiku-powered smart query
-- **Vision selection** (`lib/image-selector.ts`) — Haiku 4.5 vision picks the best candidate; falls back to `candidates[0]`. OpenAI was removed from this path (Aug 2026).
-- **Rehosting** (`lib/image-storage.ts`) — chosen images are copied into Supabase Storage so articles don't hotlink third-party URLs that rot.
+- **Vision check** (`lib/image-selector.ts` → `selectRelevantImages()`) — Haiku vision judges candidates against the article title and the subject, and returns only the ones that show it. **If it rejects all of them, no image is used** — no image beats a wrong one, and the renderers hide empty slots. Only an unavailable model falls back to the top candidate. Hero, section and every product-gallery image go through it.
+- **Rehosting** (`lib/image-storage.ts`) — chosen images are copied into Supabase Storage. **Never publish a hotlinked image**: if the copy fails, the next accepted image is tried (`chooseAndRehost()` in `lib/images.ts`).
+- **Never search with a section heading.** Headings ("What to Watch Next") have no photographable subject; that was the main source of wrong images found in the Dec 2026 audit. Extra images for news articles come from named plan entities only.
 - `resolveHeroCandidates()` — tries sources in priority order
 - `enrichArticleWithImages()` — product images + editorial sections
 - Filtering: REJECTED_PATTERNS, SMALL_IMAGE_PATTERNS, TEXT_IMAGE_PATTERNS, PREFERRED_HOSTNAMES
@@ -387,7 +388,7 @@ that checks actually ran, not that a fact-check object exists.**
 - `lib/article-types.ts` — 14 type definitions with component rules
 - `lib/models.ts` — **single source of truth for active model IDs**
 - `lib/google-images.ts` — Google image search (primary image source)
-- `lib/image-selector.ts` — Haiku 4.5 vision picks the best candidate
+- `lib/image-selector.ts` — Haiku vision check; returns only images that show the subject (or none)
 - `lib/image-storage.ts` — rehosts chosen images into Supabase Storage
 - `lib/imagen.ts` — `gpt-image-1` emergency hero generation
 - `lib/unsplash.ts` — Unsplash stock fallback

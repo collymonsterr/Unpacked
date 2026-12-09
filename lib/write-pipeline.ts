@@ -267,7 +267,7 @@ export async function runWritePipeline({
       heroStyle,
     ).catch(err => {
       console.warn('[write-pipeline] Hero image fetch failed:', (err as Error).message)
-      return { url: null, attribution: null }
+      return { url: null, attribution: null, sourceUrl: null }
     }),
   ])
   t.writing_ms = Date.now() - writeStart
@@ -346,6 +346,8 @@ export async function runWritePipeline({
   updatePayload.generation_options = {
     ...(generationOptions ?? {}),
     timings,
+    // Lets later articles avoid reusing this hero photo (lib/images.ts).
+    ...(heroResult.sourceUrl ? { hero_source_url: heroResult.sourceUrl } : {}),
   }
 
   await db

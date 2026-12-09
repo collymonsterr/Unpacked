@@ -70,6 +70,22 @@ export function routeImageRequest(request: ImageRequest): ImageSource[] {
 }
 
 /**
+ * Hosts whose image URLs can't be downloaded or expire within days. Facebook
+ * and Instagram "lookaside" links are crawler-only previews: our rehost fails,
+ * and when the page links to them directly they break (Dec 2026 audit: most
+ * broken images on live articles were these).
+ */
+const UNUSABLE_HOSTS = /(^|\.)(fbsbx\.com|fbcdn\.net|instagram\.com|cdninstagram\.com|tiktokcdn\.com)$/i
+
+export function isUnusableImageHost(url: string): boolean {
+  try {
+    return UNUSABLE_HOSTS.test(new URL(url).hostname)
+  } catch {
+    return true
+  }
+}
+
+/**
  * Filter image candidates by basic quality criteria.
  * No vision model needed — just dimension and URL checks.
  */
@@ -87,6 +103,7 @@ export function filterImageCandidates(
     if (url.includes('placeholder')) return false
     if (url.includes('no-image')) return false
     if (url.includes('default-avatar')) return false
+    if (isUnusableImageHost(img.url)) return false
 
     // Prefer landscape for heroes
     if (purpose === 'hero' && img.width > 0 && img.height > 0 && img.width < img.height) {

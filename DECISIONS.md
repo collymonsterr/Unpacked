@@ -271,3 +271,12 @@ An empty Anthropic balance stopped every article — including the daily autopil
 
 **Decision: topic picker must only anchor on things the headlines present as new**
 The first fallback run picked "GPT-5.6 vs Claude 3.5 Sonnet" because a model-tracker page used "Claude 3.5 Sonnet" as a naming example. That's a prompt gap, not a model gap — any model could make it. The picker prompt now forbids building a query around names that appear as examples or history.
+
+---
+
+## Image Accuracy — fewer, checked images (December 2026)
+
+**Decision: no image beats a wrong image.** A Dec 2026 audit of the 30 newest live articles found the hero was usually right but section and product images often were not: a DirecTV dish for Starlink, a stranger's face for "The Case Against Him", an advert as a product photo. Three causes, all in our code: (1) 54% of section images were searched by section heading + "editorial photography"; (2) the vision model's "none of these" was overruled with `candidates[0]`; (3) images that failed to copy were hotlinked and broke (11 of 15 gallery images). Fix (Colin chose option A of three): heading searches removed, the model's rejection is final, every product image is checked and galleries cap at 3, nothing hotlinked, and a hero photo isn't reused within 30 days. Trade-off accepted: articles carry fewer images.
+
+**Deferred:** option B — Wikimedia Commons and official press images for named people, places and companies, which also reduces copyright exposure from rehosting Google Images results. Option C (AI-generated images) rejected as a main strategy: AI images undercut a site whose promise is "verified".
+
