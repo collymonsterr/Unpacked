@@ -1,10 +1,11 @@
 import type { PlanEntity, ArticleContent, ArticleType, ImageDensity, ProductCard, ImageSection, ImageAttribution } from '@/types/article'
-import { routeImageRequest, filterImageCandidates, type ImageCandidate, type ImageSource } from '@/lib/image-router'
+import { routeImageRequest, filterImageCandidates, isUnusableImageHost, type ImageCandidate, type ImageSource } from '@/lib/image-router'
 import { searchPexels } from '@/lib/pexels'
 import { searchUnsplash } from '@/lib/unsplash'
 import { searchGoogleImages } from '@/lib/google-images'
-import { selectBestImage } from '@/lib/image-selector'
-import { rehostImage } from '@/lib/image-storage'
+import { selectRelevantImages } from '@/lib/image-selector'
+import { rehostImage, type RehostKind } from '@/lib/image-storage'
+import { withTimeout, dbSignal, DB_TIMEOUT_MS } from '@/lib/db-timeout'
 import { MODELS } from '@/lib/models'
 
 interface BraveImageResult {
@@ -34,14 +35,15 @@ const PREFERRED_HOSTNAMES = new Set([
   'plus.unsplash.com',
 ])
 
-function filterAndRankImageUrls(results: BraveImageResult[], allowDuplicateHosts = false): string[] {
+function filterAndRankBraveResults(results: BraveImageResult[], allowDuplicateHosts = false): BraveImageResult[] {
   const seen = new Set<string>()
-  const preferred: string[] = []
-  const others: string[] = []
+  const preferred: BraveImageResult[] = []
+  const others: BraveImageResult[] = []
 
   for (const r of results) {
     const url = r.properties?.url
     if (!url) continue
+    if (isUnusableImageHost(url)) continue
     if (REJECTED_PATTERNS.test(url)) continue
     if (SMALL_IMAGE_PATTERNS.test(url)) continue
     if (TEXT_IMAGE_PATTERNS.test(url)) continue
@@ -72,14 +74,69 @@ function filterAndRankImageUrls(results: BraveImageResult[], allowDuplicateHosts
 
     // Sort into preferred vs others
     if (PREFERRED_HOSTNAMES.has(hostname)) {
-      preferred.push(url)
+      preferred.push(r)
     } else {
-      others.push(url)
+      others.push(r)
     }
   }
 
   // Preferred sources first, then the rest
   return [...preferred, ...others]
+}
+
+function filterAndRankImageUrls(results: BraveImageResult[], allowDuplicateHosts = false): string[] {
+  return filterAndRankBraveResults(results, allowDuplicateHosts).map(r => r.properties.url)
+}
+
+/** Brave results as ImageCandidates, carrying Brave's own thumbnail for the vision check. */
+function braveToCandidates(results: BraveImageResult[], alt: string): ImageCandidate[] {
+  return results.map(r => ({
+    url: r.properties.url,
+    thumbnail: r.thumbnail?.src || r.properties.url,
+    source: 'brave' as const,
+    alt: r.title || alt,
+    width: 0, // Brave doesn't reliably return dimensions
+    height: 0,
+  }))
+}
+
+/**
+ * Let the vision model keep only the candidates that really show `subject`,
+ * then copy them into our storage. Returns up to `max` stable URLs.
+ *
+ * Two rules from the Dec 2026 image audit:
+ * - If the model rejects every candidate, return nothing. No image beats a
+ *   wrong image; the renderers already hide empty image slots.
+ * - Never publish a link to someone else's server. If a chosen image can't be
+ *   copied, try the next accepted one. Hotlinked images were the main source
+ *   of broken pictures on live articles.
+ */
+async function chooseAndRehost(
+  candidates: ImageCandidate[],
+  subject: string,
+  opts: { articleTitle?: string; max: number; articleId?: string; kind: RehostKind },
+): Promise<Array<{ url: string; sourceUrl: string; candidate: ImageCandidate }>> {
+  if (candidates.length === 0) return []
+  // Ask for a few spares so a failed copy doesn't cost the slot.
+  const accepted = await selectRelevantImages(candidates, subject, {
+    articleTitle: opts.articleTitle,
+    max: opts.max + 2,
+    articleId: opts.articleId,
+  })
+
+  const out: Array<{ url: string; sourceUrl: string; candidate: ImageCandidate }> = []
+  for (const c of accepted) {
+    if (out.length >= opts.max) break
+    if (!opts.articleId) {
+      // No article to file it under (never the case in the pipeline): keep the source.
+      out.push({ url: c.url, sourceUrl: c.url, candidate: c })
+      continue
+    }
+    const rehosted = await rehostImage(c.url, opts.articleId, opts.kind)
+    if (rehosted) out.push({ url: rehosted, sourceUrl: c.url, candidate: c })
+    else console.warn(`[images] Could not copy ${c.url.slice(0, 60)} — trying next accepted image`)
+  }
+  return out
 }
 
 async function searchBraveImages(query: string, count = 20): Promise<BraveImageResult[]> {
@@ -110,55 +167,42 @@ async function searchBraveImages(query: string, count = 20): Promise<BraveImageR
 async function fetchProductImages(
   searchQuery: string,
   maxImages: number,
-  entityName?: string
+  subject: string,
+  articleTitle: string,
+  articleId?: string,
 ): Promise<string[]> {
-  const urls: string[] = []
+  const candidates: ImageCandidate[] = []
   const seen = new Set<string>()
-  const addUrl = (u: string) => {
-    if (u && !seen.has(u)) { seen.add(u); urls.push(u) }
+  const add = (c: ImageCandidate) => {
+    if (c.url && !seen.has(c.url)) { seen.add(c.url); candidates.push(c) }
   }
 
   // Google Images first — best index for specific, named products.
-  const googleCandidates = await searchGoogleImages(searchQuery, { count: maxImages + 6 })
-  for (const c of filterImageCandidates(googleCandidates, 'product')) {
-    addUrl(c.url)
-    if (urls.length >= maxImages) break
+  const googleCandidates = await searchGoogleImages(searchQuery, { count: 10 })
+  for (const c of filterImageCandidates(googleCandidates, 'product')) add(c)
+
+  // Supplement with Brave if Google didn't return a healthy pool.
+  if (candidates.length < 6) {
+    const braveResults = filterAndRankBraveResults(await searchBraveImages(searchQuery, 20), true)
+    for (const c of braveToCandidates(braveResults, searchQuery)) add(c)
   }
 
-  // Supplement with Brave if Google didn't return enough.
-  if (urls.length < maxImages) {
-    const primaryResults = await searchBraveImages(searchQuery, 20)
-    let secondaryResults: BraveImageResult[] = []
-    if (maxImages > 2 && entityName) {
-      const secondaryQuery = `${entityName} review photo high quality`
-      secondaryResults = await searchBraveImages(secondaryQuery, 10)
-    }
-    // Allow multiple from same host for product galleries.
-    const braveUrls = filterAndRankImageUrls([...primaryResults, ...secondaryResults], true)
-    for (const u of braveUrls) {
-      addUrl(u)
-      if (urls.length >= maxImages) break
-    }
-  }
-
-  return urls.slice(0, maxImages)
+  // Every product image is checked against the product, not just the first.
+  const chosen = await chooseAndRehost(candidates, subject, {
+    articleTitle, max: maxImages, articleId, kind: 'product',
+  })
+  return chosen.map(c => c.url)
 }
 
-function getImageCount(articleType: ArticleType, productType?: string): number {
-  // Software, services, and places don't need multiple images
+/**
+ * Gallery size per product card. Capped at 3: three checked photos of the
+ * right product beat five where two are wrong, and every extra slot is another
+ * chance for an off-topic result.
+ */
+function getImageCount(_articleType: ArticleType, productType?: string): number {
   if (productType === 'software') return 1
-  if (productType === 'service') return 2
-  if (productType === 'place') return 3
-
-  // Physical products get 5 images for a proper gallery
-  switch (articleType) {
-    case 'buyer_guide':
-    case 'comparison':
-    case 'decision_guide':
-      return 5
-    default:
-      return 3
-  }
+  if (productType === 'service') return 1
+  return 3
 }
 
 /**
@@ -296,15 +340,8 @@ async function fetchFromSource(
     case 'unsplash':
       return searchUnsplash(query, { perPage: count, orientation: 'landscape' })
     case 'brave': {
-      const results = await searchBraveImages(query, 20)
-      const urls = filterAndRankImageUrls(results)
-      return urls.slice(0, count).map(url => ({
-        url,
-        source: 'brave' as const,
-        alt: query,
-        width: 0, // Brave doesn't reliably return dimensions
-        height: 0,
-      }))
+      const results = filterAndRankBraveResults(await searchBraveImages(query, 20))
+      return braveToCandidates(results.slice(0, count), query)
     }
     default:
       return []
@@ -413,11 +450,45 @@ async function resolveHeroImageUrls(
 export interface HeroImageResult {
   url: string | null
   attribution?: ImageAttribution | null
+  /** The web address the hero was copied from — stored so later articles don't reuse it. */
+  sourceUrl?: string | null
+}
+
+const HERO_REUSE_WINDOW_DAYS = 30
+
+/**
+ * Source URLs of heroes used in the last 30 days, so two articles don't share
+ * the same photo (seen in the Dec 2026 audit: GPT-6 Cyber and Mistral carried
+ * the identical stock shot). Reads `generation_options`, which is small, never
+ * the wide `article` column. Bounded: on a slow database it returns [] and the
+ * hero is chosen without the check.
+ */
+async function recentHeroSourceUrls(): Promise<string[]> {
+  try {
+    const { getSupabaseAdmin } = await import('@/lib/supabase')
+    const db = getSupabaseAdmin()
+    const since = new Date(Date.now() - HERO_REUSE_WINDOW_DAYS * 86_400_000).toISOString()
+    const query = db.from('articles')
+      .select('hero_source_url:generation_options->>hero_source_url')
+      .gte('created_at', since)
+      .not('generation_options->>hero_source_url', 'is', null)
+      .limit(500)
+      .abortSignal(dbSignal())
+      .then(({ data }) =>
+        ((data ?? []) as Array<{ hero_source_url: string | null }>)
+          .map(r => r.hero_source_url)
+          .filter((u): u is string => !!u),
+      )
+    return await withTimeout(query, DB_TIMEOUT_MS, 'recent hero source urls', [] as string[])
+  } catch {
+    return []
+  }
 }
 
 /**
  * Fetch a single hero image using the routed pipeline.
- * Returns the URL and attribution (if from Pexels/Unsplash).
+ * Returns the URL and attribution (if from Pexels/Unsplash), or `url: null`
+ * when nothing found genuinely shows the subject.
  */
 export async function fetchHeroImage(
   title: string,
@@ -428,26 +499,25 @@ export async function fetchHeroImage(
   articleId?: string,
   style?: 'editorial_photo' | 'news_photo' | 'product_photo' | 'abstract',
 ): Promise<HeroImageResult> {
-  const candidates = await resolveHeroCandidates(
+  const recent = await recentHeroSourceUrls()
+  const recentSet = new Set(recent)
+  const candidates = (await resolveHeroCandidates(
     title, articleType, excludeUrls, heroImageQuery, summary, articleId, style,
-  )
+  )).filter(c => !recentSet.has(c.url))
   if (candidates.length === 0) return { url: null }
 
-  // Vision model scans the candidates and picks the best one — the way a human
-  // would scan a Google Images grid. Falls back to the top-ranked candidate.
-  const subject = shortenTitle(title)
-  const chosen = (await selectBestImage(candidates, subject, summary, articleId)) ?? candidates[0]
-
-  // Rehost the chosen image to our own storage for a stable, hotlink-proof URL.
-  let finalUrl = chosen.url
-  if (articleId) {
-    const rehosted = await rehostImage(chosen.url, articleId, 'hero')
-    if (rehosted) finalUrl = rehosted
-  }
+  // The vision model keeps only candidates that show the article's subject;
+  // if none do, the article gets no photo hero rather than a wrong one.
+  const subject = heroImageQuery || shortenTitle(title)
+  const [chosen] = await chooseAndRehost(candidates, subject, {
+    articleTitle: title, max: 1, articleId, kind: 'hero',
+  })
+  if (!chosen) return { url: null }
 
   return {
-    url: finalUrl,
-    attribution: chosen.attribution ?? null,
+    url: chosen.url,
+    attribution: chosen.candidate.attribution ?? null,
+    sourceUrl: chosen.sourceUrl,
   }
 }
 
@@ -500,33 +570,27 @@ function getProductTypeHint(productType?: string): string {
 
 /**
  * Resolve a single editorial-section image: search via the router (Google
- * first), optionally let the vision model pick the best candidate, then rehost
- * it to our storage. Returns a stable URL or null.
+ * first), let the vision model check the results against the article, then
+ * copy the winner to our storage. Returns a stable URL, or null when nothing
+ * found genuinely shows the subject.
  */
 async function resolveSectionImage(
   query: string,
   articleType: ArticleType,
+  articleTitle: string,
   articleId?: string,
-  useVision = true,
 ): Promise<string | null> {
   const sources = routeImageRequest({ query, purpose: 'editorial_section', articleType })
-  let chosen: ImageCandidate | null = null
+  const candidates: ImageCandidate[] = []
   for (const source of sources) {
-    if (chosen) break
-    const candidates = await fetchFromSource(source, query, useVision ? 6 : 3)
-    const filtered = filterImageCandidates(candidates, 'editorial_section')
-    if (filtered.length > 0) {
-      chosen = useVision
-        ? (await selectBestImage(filtered, query, undefined, articleId)) ?? filtered[0]
-        : filtered[0]
-    }
+    if (candidates.length >= 6) break
+    const found = await fetchFromSource(source, query, 8)
+    candidates.push(...filterImageCandidates(found, 'editorial_section'))
   }
-  if (!chosen) return null
-  if (articleId) {
-    const rehosted = await rehostImage(chosen.url, articleId, 'section')
-    if (rehosted) return rehosted
-  }
-  return chosen.url
+  const [chosen] = await chooseAndRehost(candidates, query, {
+    articleTitle, max: 1, articleId, kind: 'section',
+  })
+  return chosen?.url ?? null
 }
 
 export async function enrichArticleWithImages(
@@ -536,6 +600,7 @@ export async function enrichArticleWithImages(
   articleId?: string,
 ): Promise<ArticleContent> {
   const skipProductImages = imageDensity === 'none'
+  const articleTitle = article.title ?? ''
 
   // Build entity -> search_query map
   const entityMap = new Map(entities.map((e) => [e.name.toLowerCase(), e.search_query]))
@@ -550,6 +615,8 @@ export async function enrichArticleWithImages(
     productCards.map(async (card) => {
       const maxImages = getImageCount(article.article_type, card.product_type)
       const planQuery = entityMap.get(card.entity_name.toLowerCase())
+      // What the photo must show, judged by the vision check.
+      const subject = planQuery || card.entity_name
       // Build a search query that includes the product type for better relevance
       const typeHint = getProductTypeHint(card.product_type)
       const baseQuery = planQuery
@@ -558,12 +625,11 @@ export async function enrichArticleWithImages(
           : planQuery)
         : `${card.entity_name} ${typeHint || 'product photo'}`
       console.log(`[images] Searching for "${card.entity_name}": "${baseQuery}" (max: ${maxImages})`)
-      let imageUrls = await fetchProductImages(baseQuery, maxImages, card.entity_name)
-      // Rehost the primary (most prominent) product image for a stable URL.
-      // Gallery extras stay hotlinked to bound pipeline time.
-      if (articleId && imageUrls.length > 0) {
-        const rehosted = await rehostImage(imageUrls[0], articleId, 'product')
-        if (rehosted) imageUrls = [rehosted, ...imageUrls.slice(1)]
+      let imageUrls = await fetchProductImages(baseQuery, maxImages, subject, articleTitle, articleId)
+      // One retry with the bare name if nothing passed the check.
+      if (imageUrls.length === 0 && baseQuery !== card.entity_name) {
+        console.log(`[images] Retry for "${card.entity_name}" with the bare name`)
+        imageUrls = await fetchProductImages(card.entity_name, maxImages, subject, articleTitle, articleId)
       }
       return { entity_name: card.entity_name, imageUrls }
     })
@@ -572,8 +638,8 @@ export async function enrichArticleWithImages(
   // Build name -> urls map
   const imageMap = new Map(imageResults.map((r) => [r.entity_name, r.imageUrls]))
 
-  // Find all image_section entries and fetch their images in parallel
-  // These are editorial/lifestyle images — route through Pexels/Unsplash first
+  // Find all image_section entries and fetch their images in parallel.
+  // These come from the writer, which is told to name a photographable subject.
   const imageSections = article.sections
     .map((s, idx) => ({ section: s, idx }))
     .filter((x): x is { section: ImageSection; idx: number } => x.section.type === 'image_section')
@@ -584,10 +650,11 @@ export async function enrichArticleWithImages(
         section.images.map(async (img) => {
           // Skip images that already have a URL (e.g. user-uploaded) or have no search query
           if (!img.search_query || img.image_url) return img
-          // Google-first search → vision pick → rehost.
+          // Google-first search → vision check → copy to our storage.
           const imageUrl = await resolveSectionImage(
             img.search_query,
             article.article_type as ArticleType,
+            articleTitle,
             articleId,
           )
           return { ...img, image_url: imageUrl }
@@ -619,125 +686,48 @@ export async function enrichArticleWithImages(
     return section
   })
 
-  // ── Fix 2: Enforce image minimums ──
-  const isProductArticle = ['buyer_guide', 'comparison', 'decision_guide'].includes(article.article_type)
-  const MIN_PRODUCT_IMAGES = 4
-
-  if (isProductArticle && !skipProductImages) {
-    // Retry for product cards with fewer than 4 images
-    const retryPromises = enrichedSections
-      .map((section, idx) => ({ section, idx }))
-      .filter(({ section }) =>
-        section.type === 'product_card' &&
-        ((section as unknown as ProductCard).image_urls?.length ?? 0) < MIN_PRODUCT_IMAGES
-      )
-      .map(async ({ section, idx }) => {
-        const card = section as unknown as ProductCard
-        const currentUrls = card.image_urls ?? []
-        const needed = MIN_PRODUCT_IMAGES - currentUrls.length
-        if (needed <= 0) return
-
-        // Retry with a different query variation
-        const retryQuery = `${card.entity_name} review`
-        console.log(`[images] Retry for "${card.entity_name}": need ${needed} more images, query: "${retryQuery}"`)
-        const extraUrls = await fetchProductImages(retryQuery, needed + 2, card.entity_name)
-        const newUrls = extraUrls.filter(u => !currentUrls.includes(u)).slice(0, needed)
-
-        if (newUrls.length > 0) {
-          const combined = [...currentUrls, ...newUrls]
-          enrichedSections[idx] = {
-            ...card,
-            image_url: combined[0] ?? null,
-            image_urls: combined,
-          }
-          console.log(`[images] Retry added ${newUrls.length} images for "${card.entity_name}" (now ${combined.length})`)
-        }
-      })
-
-    await Promise.all(retryPromises)
-
-    // Inject editorial images if none exist — route through Pexels/Unsplash first
-    const hasEditorialImages = enrichedSections.some(s => s.type === 'image_section')
-    if (!hasEditorialImages) {
-      const titleTopic = article.title.split(/[:|—]/)[0].trim()
-      const editorialQuery = `${titleTopic} editorial photography`
-      console.log(`[images] No editorial images — searching via router: "${editorialQuery}"`)
-
-      // Google-first search → vision pick → rehost.
-      const editorialUrl = await resolveSectionImage(
-        editorialQuery,
-        article.article_type as ArticleType,
-        articleId,
-      )
-      const editorialUrls = editorialUrl ? [editorialUrl] : []
-
-      if (editorialUrls.length > 0) {
-        const imageSection = {
-          type: 'image_section' as const,
-          heading: '',
-          images: editorialUrls.map(url => ({ search_query: editorialQuery, caption: '', image_url: url })),
-          layout: 'single' as const,
-        }
-
-        // Find insertion point: after 2nd content_section, or after 3rd product_card
-        let insertIdx = -1
-        let contentCount = 0
-        let productCount = 0
-        for (let i = 0; i < enrichedSections.length; i++) {
-          if (enrichedSections[i].type === 'content_section') {
-            contentCount++
-            if (contentCount === 2) { insertIdx = i + 1; break }
-          }
-          if (enrichedSections[i].type === 'product_card') {
-            productCount++
-            if (productCount === 3 && insertIdx === -1) { insertIdx = i + 1 }
-          }
-        }
-
-        if (insertIdx > 0) {
-          enrichedSections.splice(insertIdx, 0, imageSection as unknown as typeof enrichedSections[0])
-          console.log(`[images] Injected editorial image section at index ${insertIdx}`)
-        }
-      }
-    }
-  }
-
-  // ── Fix 3: Enforce editorial image minimums for news/analysis articles ──
+  // ── News/analysis: add photos of the people, companies and places named ──
+  // These articles used to get 2–3 extra images searched by SECTION HEADING
+  // ("What to Watch Next editorial photography"), which returned unrelated
+  // stock photos — the single biggest source of wrong images in the Dec 2026
+  // audit. Now an extra image is only searched for a named entity from the
+  // plan, and only kept if the vision check confirms it shows that entity.
+  // Product articles no longer get a title-based filler image at all.
   const isNewsArticle = ['news_analysis', 'breaking_news', 'trend_analysis', 'deep_dive'].includes(article.article_type)
   if (isNewsArticle) {
     const existingEditorial = enrichedSections.filter(s => s.type === 'image_section').length
-    const minEditorial = article.article_type === 'breaking_news' ? 2 : 3
-    const needed = minEditorial - existingEditorial
+    const minEditorial = article.article_type === 'breaking_news' ? 1 : 2
+    const needed = Math.min(minEditorial - existingEditorial, entities.length)
 
     if (needed > 0) {
-      // Build search queries from content_section headings — specific and photographable
       const contentSections = enrichedSections
         .map((s, idx) => ({ s, idx }))
-        .filter(x => x.s.type === 'content_section' && (x.s as { heading?: string }).heading)
+        .filter(x => x.s.type === 'content_section')
 
       // Pick sections evenly spread through the article
       const step = Math.max(1, Math.floor(contentSections.length / (needed + 1)))
-      const targets = []
-      for (let i = step; i < contentSections.length && targets.length < needed; i += step) {
-        targets.push(contentSections[i])
+      const slots: number[] = []
+      for (let i = step; i < contentSections.length && slots.length < needed; i += step) {
+        slots.push(contentSections[i].idx)
       }
 
+      const picks = entities.filter(e => e.search_query || e.name).slice(0, slots.length)
       const injected = await Promise.all(
-        targets.map(async ({ s, idx }) => {
-          const heading = (s as { heading?: string }).heading ?? ''
-          const searchQuery = `${heading} editorial photography`
+        picks.map(async (entity, n) => {
+          const searchQuery = entity.search_query || entity.name
           const imageUrl = await resolveSectionImage(
             searchQuery,
             article.article_type as ArticleType,
+            articleTitle,
             articleId,
           )
           if (!imageUrl) return null
           return {
-            insertAfter: idx,
+            insertAfter: slots[n],
             section: {
               type: 'image_section' as const,
               heading: '',
-              images: [{ search_query: searchQuery, caption: '', image_url: imageUrl }],
+              images: [{ search_query: searchQuery, caption: entity.name, image_url: imageUrl }],
               layout: 'single' as const,
             },
           }
@@ -749,7 +739,7 @@ export async function enrichArticleWithImages(
       valid.sort((a, b) => b.insertAfter - a.insertAfter)
       for (const { insertAfter, section } of valid) {
         enrichedSections.splice(insertAfter + 1, 0, section as unknown as typeof enrichedSections[0])
-        console.log(`[images] Injected news editorial image after section ${insertAfter}`)
+        console.log(`[images] Injected entity image after section ${insertAfter}`)
       }
     }
   }
@@ -757,10 +747,12 @@ export async function enrichArticleWithImages(
   // Logging
   const productCardsWithImages = enrichedSections
     .filter(s => s.type === 'product_card')
-    .filter(s => ((s as unknown as ProductCard).image_urls?.length ?? 0) >= MIN_PRODUCT_IMAGES)
-  const editorialCount = enrichedSections.filter(s => s.type === 'image_section').length
+    .filter(s => ((s as unknown as ProductCard).image_urls?.length ?? 0) > 0)
+  const editorialFilled = enrichedSections
+    .filter((s): s is ImageSection => s.type === 'image_section')
+    .filter(s => s.images.some(img => img.image_url)).length
   const totalProducts = enrichedSections.filter(s => s.type === 'product_card').length
-  console.log(`[images] Article "${article.title?.slice(0, 40)}": ${productCardsWithImages.length}/${totalProducts} cards with ${MIN_PRODUCT_IMAGES}+ images, ${editorialCount} editorial sections`)
+  console.log(`[images] Article "${article.title?.slice(0, 40)}": ${productCardsWithImages.length}/${totalProducts} product cards with images, ${editorialFilled} editorial images`)
 
   return { ...article, sections: enrichedSections }
 }

@@ -2,13 +2,10 @@
  * Vision-based image selection.
  *
  * Replicates the final step a human takes when sourcing an image: after
- * Google Images returns a grid of candidates, a person visually scans them
- * and picks the single best one. We do the same — send the candidate
- * thumbnails to a vision model and let it choose, instead of blindly taking
- * the first URL that passes a regex.
- *
- * Primary: Claude Haiku 4.5 (vision). Fallback: GPT-4o-mini (vision).
- * Final fallback: the top-ranked candidate (candidates[0]).
+ * Google Images returns a grid of candidates, a person visually scans them,
+ * keeps the ones that really show the subject, and walks away if none do.
+ * We do the same with a vision model (Claude Haiku, `MODELS.haiku`), judging
+ * each candidate against the article as well as the search words.
  *
  * Thumbnails (not full-res originals) are sent to the model — they're small,
  * fast, reliably fetchable (Google CDN), and cheaper to process.
@@ -21,50 +18,65 @@ import { MODELS } from '@/lib/models'
 const HAIKU_MODEL = MODELS.haiku
 const MAX_CANDIDATES = 10
 
+/**
+ * The model's verdict: the 1-based numbers of the candidates that genuinely
+ * show the subject, best first. An empty list means "none of these are right".
+ */
 interface SelectionResult {
-  index: number // 1-based; 0 means "none acceptable"
+  matches: number[]
   reason?: string
 }
 
-function buildInstruction(subject: string, context: string | undefined, n: number): string {
-  return `You are a senior photo editor choosing the single best image for an editorial article.
+function buildInstruction(
+  subject: string,
+  articleTitle: string | undefined,
+  n: number,
+  max: number,
+): string {
+  return `You are a strict senior photo editor at a serious publication, checking whether search results are usable in an article.
 
-The article is about: ${subject}${context ? `\nContext: ${context}` : ''}
+Article title: ${articleTitle || '(not given)'}
+This image slot must show: ${subject}
 
-Below are ${n} candidate images, numbered 1 to ${n}. Pick the ONE best image for the hero/lead slot.
+Below are ${n} candidate images, numbered 1 to ${n}.
 
-Choose the image that:
-- Clearly and accurately shows the actual subject above (the real product/person/place/thing — not a lookalike, not an unrelated stock concept)
-- Looks like a real, sharp, high-quality photograph
-- Has NO text overlay, watermark, logo, infographic, chart, collage, or screenshot framing
-- Is suitable as a wide editorial hero image
+An image is ACCEPTABLE only if ALL of these are true:
+- It clearly shows the subject above. If the subject names a specific product, model, person, team, place, building or company, the image must show THAT exact one, not a lookalike, a competitor, or a generic stand-in.
+- A reader of this article would immediately see why it is there.
+- It is a real photograph (or, for software, a screenshot of that exact software).
+- It is not mostly text, an advert, a banner, a poster, a logo on its own, a meme, a collage, an infographic or a chart.
+- It does not merely match a word in the subject (for example the word "honest" spelled out, or a random person for "the case against him").
 
-Reject images that are off-topic, low quality, watermarked, text-heavy, collages, or the wrong subject.
+Being off-topic is worse than having no image. If none are acceptable, say so.
 
 Respond with ONLY a JSON object, no prose:
-{"index": <number 1-${n}, or 0 if none are acceptable>, "reason": "<short reason>"}`
+{"matches": [<up to ${max} acceptable image numbers, best first; [] if none>], "reason": "<short reason>"}`
 }
 
 function parseSelection(text: string, n: number): SelectionResult | null {
   if (!text) return null
-  // Pull the first {...} block out of the response.
   const match = text.match(/\{[\s\S]*\}/)
-  const raw = match ? match[0] : text
+  if (!match) return null
   try {
-    const parsed = JSON.parse(raw) as { index?: unknown; reason?: unknown }
-    const idx = Number(parsed.index)
-    if (Number.isInteger(idx) && idx >= 0 && idx <= n) {
-      return { index: idx, reason: typeof parsed.reason === 'string' ? parsed.reason : undefined }
+    const parsed = JSON.parse(match[0]) as { matches?: unknown; index?: unknown; reason?: unknown }
+    const reason = typeof parsed.reason === 'string' ? parsed.reason : undefined
+    const raw = Array.isArray(parsed.matches)
+      ? parsed.matches
+      : parsed.index !== undefined ? [parsed.index] : null
+    if (!raw) return null
+    const seen = new Set<number>()
+    const matches: number[] = []
+    for (const v of raw) {
+      const idx = Number(v)
+      if (Number.isInteger(idx) && idx >= 1 && idx <= n && !seen.has(idx)) {
+        seen.add(idx)
+        matches.push(idx)
+      }
     }
+    return { matches, reason }
   } catch {
-    // Fall through to a looser numeric parse.
+    return null
   }
-  const numMatch = raw.match(/\d+/)
-  if (numMatch) {
-    const idx = Number(numMatch[0])
-    if (idx >= 0 && idx <= n) return { index: idx }
-  }
-  return null
 }
 
 async function logUsage(
@@ -91,7 +103,8 @@ async function logUsage(
 async function selectWithHaiku(
   thumbs: string[],
   subject: string,
-  context: string | undefined,
+  articleTitle: string | undefined,
+  max: number,
   articleId?: string,
 ): Promise<SelectionResult | null> {
   const apiKey = process.env.ANTHROPIC_API_KEY
@@ -103,7 +116,7 @@ async function selectWithHaiku(
   const anthropic = createAnthropic({ apiKey, maxRetries: 1, timeout: 20_000 })
 
   const content: AnthropicSDK.MessageParam['content'] = [
-    { type: 'text', text: buildInstruction(subject, context, thumbs.length) },
+    { type: 'text', text: buildInstruction(subject, articleTitle, thumbs.length, max) },
   ]
   thumbs.forEach((url, i) => {
     content.push({ type: 'text', text: `Image ${i + 1}:` })
@@ -112,7 +125,7 @@ async function selectWithHaiku(
 
   const message = await anthropic.messages.create({
     model: HAIKU_MODEL,
-    max_tokens: 150,
+    max_tokens: 200,
     messages: [{ role: 'user', content }],
   })
 
@@ -128,43 +141,52 @@ async function selectWithHaiku(
 }
 
 /**
- * Pick the best image from a candidate list using a vision model.
- * Always returns a candidate when the list is non-empty (never null unless empty),
- * falling back to the top-ranked candidate if the model can't decide.
+ * Ask the vision model which candidates genuinely show `subject` and return
+ * them best first, at most `max`.
+ *
+ * The model's "none of these" is final: it returns []. Showing no image is
+ * better than showing a wrong one (Dec 2026 audit: the old code used the top
+ * search result even after the model rejected it, which is how unrelated
+ * stock photos reached live articles).
+ *
+ * Only when the model can't be asked at all (no key, API error, unparseable
+ * reply) does it fall back to the single top-ranked candidate, so an Anthropic
+ * outage degrades to the old behaviour instead of stripping every image.
  */
-export async function selectBestImage(
+export async function selectRelevantImages(
   candidates: ImageCandidate[],
   subject: string,
-  context?: string,
-  articleId?: string,
-): Promise<ImageCandidate | null> {
-  if (candidates.length === 0) return null
-  if (candidates.length === 1) return candidates[0]
-
+  options: { articleTitle?: string; max?: number; articleId?: string } = {},
+): Promise<ImageCandidate[]> {
+  if (candidates.length === 0) return []
+  const max = Math.max(1, options.max ?? 1)
   const pool = candidates.slice(0, MAX_CANDIDATES)
   const thumbs = pool.map(c => c.thumbnail || c.url)
 
+  let result: SelectionResult | null = null
   try {
-    // Haiku 4.5 vision picks the best; on any failure we fall through to the
-    // top-ranked candidate below. (No OpenAI fallback — kept off the image path.)
-    const result = await selectWithHaiku(thumbs, subject, context, articleId).catch(() => null)
-
-    if (result && result.index >= 1 && result.index <= pool.length) {
-      const chosen = pool[result.index - 1]
-      console.log(
-        `[image-selector] Picked #${result.index}/${pool.length} for "${subject.slice(0, 40)}"` +
-        (result.reason ? ` — ${result.reason.slice(0, 60)}` : ''),
-      )
-      return chosen
-    }
-
-    if (result && result.index === 0) {
-      // Model judged none acceptable — fall back to top-ranked candidate.
-      console.log(`[image-selector] Model rejected all candidates for "${subject.slice(0, 40)}" — using top rank`)
-    }
+    result = await selectWithHaiku(thumbs, subject, options.articleTitle, max, options.articleId)
   } catch (err) {
     console.warn(`[image-selector] Selection failed: ${(err as Error).message}`)
   }
 
-  return candidates[0]
+  if (!result) {
+    console.warn(`[image-selector] No verdict for "${subject.slice(0, 40)}" — using top-ranked candidate`)
+    return [pool[0]]
+  }
+
+  if (result.matches.length === 0) {
+    console.log(
+      `[image-selector] Rejected all ${pool.length} for "${subject.slice(0, 40)}"` +
+      (result.reason ? ` — ${result.reason.slice(0, 80)}` : ''),
+    )
+    return []
+  }
+
+  const chosen = result.matches.slice(0, max).map(i => pool[i - 1])
+  console.log(
+    `[image-selector] Accepted #${result.matches.slice(0, max).join(',')}/${pool.length} for "${subject.slice(0, 40)}"` +
+    (result.reason ? ` — ${result.reason.slice(0, 60)}` : ''),
+  )
+  return chosen
 }
